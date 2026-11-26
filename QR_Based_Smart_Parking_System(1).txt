@@ -1,0 +1,530 @@
+import base64
+import io
+import math
+import os
+import sqlite3
+import uuid
+from datetime import datetime
+
+import qrcode
+from flask import (
+    Flask,
+    flash,
+    redirect,
+    render_template_string,
+    request,
+    url_for,
+)
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "change-this-prototype-secret")
+
+# ---------------- SYSTEM CONFIGURATION ----------------
+TOTAL_SLOTS = 12
+HOURLY_RATE = 40.0
+DB_FILE = "smart_parking.db"
+
+VEHICLE_TYPES = ("Car / SUV", "Two-Wheeler", "EV")
+
+
+# ---------------- DATABASE LAYER ----------------
+def get_db():
+    """Create a database connection with dictionary-like rows."""
+    conn = sqlite3.connect(DB_FILE, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db():
+    """Create the parking table and its useful indexes."""
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS parking_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id TEXT UNIQUE NOT NULL,
+                vehicle_no TEXT NOT NULL,
+                vehicle_type TEXT NOT NULL,
+                slot_no INTEGER NOT NULL,
+                entry_time TEXT NOT NULL,
+                exit_time TEXT,
+                duration_mins INTEGER,
+                amount_paid REAL DEFAULT 0.0,
+                status TEXT NOT NULL
+                    CHECK(status IN ('PARKED', 'EXITED'))
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_parking_status
+            ON parking_logs(status)
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_vehicle_status
+            ON parking_logs(vehicle_no, status)
+        """)
+
+
+def find_nearest_free_slot(conn):
+    """Return the lowest-numbered free slot, or None if full."""
+    rows = conn.execute(
+        "SELECT slot_no FROM parking_logs WHERE status = 'PARKED'"
+    ).fetchall()
+    occupied = {row["slot_no"] for row in rows}
+
+    for slot_number in range(1, TOTAL_SLOTS + 1):
+        if slot_number not in occupied:
+            return slot_number
+    return None
+
+
+def create_qr_base64(payload):
+    """Generate a QR image and return its Base64 representation."""
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=8,
+        border=2,
+    )
+    qr.add_data(payload)
+    qr.make(fit=True)
+
+    image = qr.make_image(fill_color="#0f172a", back_color="#ffffff")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+
+# ---------------- FRONTEND ----------------
+PROTOTYPE_UI = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QR-Based Smart Parking System</title>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <style>
+        :root {
+            --primary: #2563eb;
+            --dark: #0f172a;
+            --bg: #f1f5f9;
+            --green: #16a34a;
+            --red: #dc2626;
+        }
+        * { box-sizing: border-box; font-family: Arial, sans-serif; }
+        body { background: var(--bg); color: var(--dark); margin: 0; padding: 18px; }
+        .wrapper { max-width: 1150px; margin: auto; }
+        .topbar {
+            background: var(--dark); color: white; padding: 20px;
+            border-radius: 12px; display: flex; justify-content: space-between;
+            align-items: center; flex-wrap: wrap; gap: 15px; margin-bottom: 20px;
+        }
+        .topbar h1 { margin: 0 0 5px; font-size: 22px; }
+        .kpis { display: flex; flex-wrap: wrap; gap: 10px; }
+        .kpi-box { background: #263449; padding: 10px 14px; border-radius: 8px; text-align: center; }
+        .kpi-box span { display: block; font-size: 11px; opacity: .8; }
+        .kpi-box strong { font-size: 18px; color: #38bdf8; }
+        .flash { background: #fef3c7; border-left: 5px solid #f59e0b;
+                 padding: 12px; border-radius: 6px; margin-bottom: 15px; }
+        .main-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 18px; }
+        @media (max-width: 800px) { .main-grid { grid-template-columns: 1fr; } }
+        .card { background: white; padding: 20px; border-radius: 12px;
+                box-shadow: 0 3px 8px #0000000d; margin-bottom: 18px; }
+        .card h2 { margin-top: 0; font-size: 18px; border-bottom: 1px solid #e2e8f0; padding-bottom: 10px; }
+        .slot-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
+        @media (max-width: 600px) { .slot-grid { grid-template-columns: repeat(3, 1fr); } }
+        .slot { padding: 13px 5px; border-radius: 8px; text-align: center;
+                font-weight: bold; border: 2px solid transparent; }
+        .free { background: #dcfce7; color: #166534; border-color: #86efac; }
+        .occupied { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }
+        .slot small { display: block; font-size: 11px; margin-top: 5px; }
+        label { display: block; font-size: 13px; font-weight: bold; margin: 10px 0 5px; }
+        input, select { width: 100%; padding: 11px; border: 1px solid #cbd5e1;
+                        border-radius: 6px; font-size: 14px; margin-bottom: 8px; }
+        button { width: 100%; padding: 11px; border: 0; border-radius: 6px;
+                 font-size: 15px; font-weight: bold; cursor: pointer;
+                 color: white; background: var(--primary); margin-top: 8px; }
+        button:hover { opacity: .92; }
+        .btn-red { background: var(--red); }
+        .btn-outline { background: white; color: var(--primary); border: 1px solid var(--primary); }
+        .gate-status { padding: 10px; border-radius: 6px; text-align: center;
+                       font-weight: bold; margin-bottom: 12px; font-size: 13px; }
+        .gate-closed { background: #f1f5f9; color: #475569; border: 1px dashed #94a3b8; }
+        .gate-open { background: #dcfce7; color: #15803d; border: 2px solid #22c55e; }
+        .ticket-card { margin-top: 15px; padding: 15px; border: 2px dashed #2563eb;
+                       border-radius: 10px; background: #eff6ff; text-align: center; }
+        .ticket-card img { width: 170px; height: 170px; margin: 8px 0; }
+        .receipt-card { margin-top: 15px; padding: 15px; border: 2px solid #16a34a;
+                        border-radius: 10px; background: #f0fdf4; line-height: 1.8; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 700px; }
+        th, td { padding: 10px; text-align: left; border-bottom: 1px solid #e2e8f0; }
+        th { background: #f8fafc; }
+        .badge { padding: 4px 8px; border-radius: 12px; font-size: 11px; font-weight: bold; }
+        .badge-parked { background: #dbeafe; color: #1e40af; }
+        .badge-done { background: #dcfce7; color: #166534; }
+        #reader { width: 100%; margin: 12px 0; }
+        code { overflow-wrap: anywhere; }
+    </style>
+</head>
+<body>
+<div class="wrapper">
+    <div class="topbar">
+        <div>
+            <h1>QR-Based Smart Parking System</h1>
+            <small style="color:#cbd5e1;">Automated Ticketing and Parking Management Prototype</small>
+        </div>
+        <div class="kpis">
+            <div class="kpi-box"><span>Available</span><strong>{{ free_slots }}/{{ total_slots }}</strong></div>
+            <div class="kpi-box"><span>Rate</span><strong>₹{{ rate }}/hr</strong></div>
+            <div class="kpi-box"><span>Total Revenue</span><strong>₹{{ "%.2f"|format(total_revenue) }}</strong></div>
+        </div>
+    </div>
+
+    {% with messages = get_flashed_messages() %}
+      {% for msg in messages %}<div class="flash">{{ msg }}</div>{% endfor %}
+    {% endwith %}
+
+    <div class="card">
+        <h2>Live Parking Bay Status - Zone A</h2>
+        <div class="slot-grid">
+            {% for slot in slots %}
+            <div class="slot {{ 'occupied' if slot.occupied else 'free' }}">
+                BAY-{{ "%02d"|format(slot.number) }}
+                <small>{{ slot.vehicle if slot.occupied else 'AVAILABLE' }}</small>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+
+    <div class="main-grid">
+        <div class="card">
+            <h2>Entry Kiosk - Generate QR Ticket</h2>
+            <div class="gate-status {{ 'gate-open' if entry_gate_open else 'gate-closed' }}">
+                {% if entry_gate_open %}
+                    ENTRY BARRIER: OPEN - PROCEED TO BAY #{{ new_ticket.slot }}
+                {% else %}
+                    ENTRY BARRIER: CLOSED - REGISTER VEHICLE
+                {% endif %}
+            </div>
+
+            <form method="POST" action="{{ url_for('vehicle_entry') }}">
+                <label>Vehicle Registration Number</label>
+                <input type="text" name="vehicle_no" placeholder="e.g. UP32 AB 1234"
+                       maxlength="20" required>
+                <label>Vehicle Category</label>
+                <select name="vehicle_type" required>
+                    {% for vehicle_type in vehicle_types %}
+                    <option value="{{ vehicle_type }}">{{ vehicle_type }}</option>
+                    {% endfor %}
+                </select>
+                <button type="submit">Generate QR Pass &amp; Open Gate</button>
+            </form>
+
+            {% if new_ticket %}
+            <div class="ticket-card">
+                <strong>DIGITAL PARKING PASS</strong><br>
+                <img src="data:image/png;base64,{{ new_ticket.qr_b64 }}" alt="Parking QR Code"><br>
+                <div><b>Vehicle:</b> {{ new_ticket.vehicle }} ({{ new_ticket.type }})</div>
+                <div><b>Assigned Bay:</b> BAY-{{ "%02d"|format(new_ticket.slot) }}</div>
+                <div style="margin-top:6px;font-size:12px;">
+                    <b>Ticket ID:</b> <code>{{ new_ticket.ticket_id }}</code>
+                </div>
+                <small>Scan this QR code at the exit kiosk.</small>
+            </div>
+            {% endif %}
+        </div>
+
+        <div class="card">
+            <h2>Exit Kiosk - QR Scanner</h2>
+            <div class="gate-status {{ 'gate-open' if exit_gate_open else 'gate-closed' }}">
+                {{ 'EXIT BARRIER: OPEN - THANK YOU!' if exit_gate_open else 'EXIT BARRIER: CLOSED - SCAN TICKET' }}
+            </div>
+
+            <button type="button" class="btn-outline" onclick="startScanner()">
+                Activate Camera QR Scanner
+            </button>
+            <div id="reader"></div>
+
+            <form id="exitForm" method="POST" action="{{ url_for('vehicle_exit') }}">
+                <label>Ticket ID (auto-filled after scan)</label>
+                <input type="text" id="ticket_input" name="ticket_id"
+                       placeholder="Scan QR or enter Ticket ID" required>
+                <button type="submit" class="btn-red">Verify Ticket &amp; Calculate Fee</button>
+            </form>
+
+            {% if receipt %}
+            <div class="receipt-card">
+                <h3 style="margin:0;color:#15803d;">Exit Receipt</h3>
+                <div><b>Vehicle:</b> {{ receipt.vehicle }} ({{ receipt.type }})</div>
+                <div><b>Bay Released:</b> BAY-{{ "%02d"|format(receipt.slot) }}</div>
+                <div><b>Entry Time:</b> {{ receipt.entry }}</div>
+                <div><b>Exit Time:</b> {{ receipt.exit }}</div>
+                <div><b>Duration:</b> {{ receipt.mins }} minute(s)</div>
+                <div><b>Billed Hours:</b> {{ receipt.hours }}</div>
+                <hr>
+                <h3>Total Fee: ₹{{ "%.2f"|format(receipt.amount) }}</h3>
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Parking Database Logs</h2>
+        <div style="overflow-x:auto;">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Bay</th><th>Vehicle No.</th><th>Type</th><th>Entry Time</th>
+                        <th>Ticket ID</th><th>Fee</th><th>Status</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for row in logs %}
+                    <tr>
+                        <td><b>BAY-{{ "%02d"|format(row['slot_no']) }}</b></td>
+                        <td>{{ row['vehicle_no'] }}</td>
+                        <td>{{ row['vehicle_type'] }}</td>
+                        <td>{{ row['entry_time'][11:19] }}</td>
+                        <td><code>{{ row['ticket_id'] }}</code></td>
+                        <td>₹{{ "%.2f"|format(row['amount_paid']) }}</td>
+                        <td>
+                            {% if row['status'] == 'PARKED' %}
+                            <span class="badge badge-parked">PARKED</span>
+                            {% else %}
+                            <span class="badge badge-done">EXITED</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% else %}
+                    <tr><td colspan="7" style="text-align:center;">No parking activity recorded yet.</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<script>
+    let scanner = null;
+
+    async function startScanner() {
+        if (typeof Html5Qrcode === "undefined") {
+            alert("QR scanner library could not be loaded. Enter the Ticket ID manually.");
+            return;
+        }
+
+        try {
+            scanner = new Html5Qrcode("reader");
+            await scanner.start(
+                { facingMode: "environment" },
+                { fps: 10, qrbox: { width: 220, height: 220 } },
+                async (decodedText) => {
+                    document.getElementById("ticket_input").value = decodedText;
+                    await scanner.stop();
+                    document.getElementById("exitForm").submit();
+                },
+                () => {}
+            );
+        } catch (error) {
+            alert("Camera access unavailable or denied. Use localhost/HTTPS and allow camera permission, or enter the Ticket ID manually.");
+        }
+    }
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------- DASHBOARD HELPER ----------------
+def render_dashboard(**extra_context):
+    with get_db() as conn:
+        active = conn.execute(
+            "SELECT * FROM parking_logs WHERE status = 'PARKED' ORDER BY slot_no"
+        ).fetchall()
+        logs = conn.execute(
+            "SELECT * FROM parking_logs ORDER BY id DESC LIMIT 15"
+        ).fetchall()
+        revenue_row = conn.execute(
+            "SELECT COALESCE(SUM(amount_paid), 0) AS total "
+            "FROM parking_logs WHERE status = 'EXITED'"
+        ).fetchone()
+
+    occupied_map = {row["slot_no"]: row["vehicle_no"] for row in active}
+    slots = [
+        {
+            "number": number,
+            "occupied": number in occupied_map,
+            "vehicle": occupied_map.get(number, ""),
+        }
+        for number in range(1, TOTAL_SLOTS + 1)
+    ]
+
+    context = {
+        "slots": slots,
+        "free_slots": TOTAL_SLOTS - len(active),
+        "total_slots": TOTAL_SLOTS,
+        "rate": HOURLY_RATE,
+        "total_revenue": revenue_row["total"],
+        "logs": logs,
+        "vehicle_types": VEHICLE_TYPES,
+        "new_ticket": None,
+        "receipt": None,
+        "entry_gate_open": False,
+        "exit_gate_open": False,
+    }
+    context.update(extra_context)
+    return render_template_string(PROTOTYPE_UI, **context)
+
+
+# ---------------- ROUTES ----------------
+@app.route("/", methods=["GET"])
+def home():
+    return render_dashboard()
+
+
+@app.route("/entry", methods=["POST"])
+def vehicle_entry():
+    vehicle_no = request.form.get("vehicle_no", "").strip().upper()
+    vehicle_type = request.form.get("vehicle_type", "Car / SUV").strip()
+
+    if not vehicle_no:
+        flash("Vehicle registration number is required.")
+        return redirect(url_for("home"))
+
+    if len(vehicle_no) > 20:
+        flash("Vehicle registration number is too long.")
+        return redirect(url_for("home"))
+
+    if vehicle_type not in VEHICLE_TYPES:
+        flash("Please select a valid vehicle category.")
+        return redirect(url_for("home"))
+
+    ticket_id = uuid.uuid4().hex[:12].upper()
+    entry_time = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    # BEGIN IMMEDIATE locks the write transaction before checking/assigning a slot.
+    # This helps prevent two simultaneous entries from receiving the same bay.
+    try:
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            already_parked = conn.execute(
+                "SELECT id FROM parking_logs "
+                "WHERE vehicle_no = ? AND status = 'PARKED'",
+                (vehicle_no,),
+            ).fetchone()
+
+            if already_parked:
+                flash(f"Vehicle {vehicle_no} is already inside the parking facility.")
+                return redirect(url_for("home"))
+
+            slot = find_nearest_free_slot(conn)
+            if slot is None:
+                flash("PARKING FULL: Entry barrier remains closed.")
+                return redirect(url_for("home"))
+
+            conn.execute(
+                """
+                INSERT INTO parking_logs
+                    (ticket_id, vehicle_no, vehicle_type, slot_no, entry_time, status)
+                VALUES (?, ?, ?, ?, ?, 'PARKED')
+                """,
+                (ticket_id, vehicle_no, vehicle_type, slot, entry_time),
+            )
+    except sqlite3.Error:
+        app.logger.exception("Database error while registering vehicle entry.")
+        flash("A database error occurred. Please try again.")
+        return redirect(url_for("home"))
+
+    qr_b64 = create_qr_base64(ticket_id)
+    return render_dashboard(
+        entry_gate_open=True,
+        new_ticket={
+            "ticket_id": ticket_id,
+            "vehicle": vehicle_no,
+            "type": vehicle_type,
+            "slot": slot,
+            "qr_b64": qr_b64,
+        },
+    )
+
+
+@app.route("/exit", methods=["POST"])
+def vehicle_exit():
+    ticket_id = request.form.get("ticket_id", "").strip().upper()
+
+    if not ticket_id:
+        flash("Please scan or enter a Ticket ID.")
+        return redirect(url_for("home"))
+
+    try:
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            record = conn.execute(
+                "SELECT * FROM parking_logs "
+                "WHERE ticket_id = ? AND status = 'PARKED'",
+                (ticket_id,),
+            ).fetchone()
+
+            if not record:
+                flash("INVALID QR TICKET: Ticket not found or already used.")
+                return redirect(url_for("home"))
+
+            entry_dt = datetime.fromisoformat(record["entry_time"])
+            exit_dt = datetime.now().astimezone()
+
+            # Use elapsed seconds for billing. Any started hour is charged as a full hour.
+            duration_secs = max(0, (exit_dt - entry_dt).total_seconds())
+            duration_mins = max(1, math.ceil(duration_secs / 60))
+            billed_hours = max(1, math.ceil(duration_secs / 3600))
+            amount = billed_hours * HOURLY_RATE
+
+            conn.execute(
+                """
+                UPDATE parking_logs
+                SET exit_time = ?, duration_mins = ?, amount_paid = ?, status = 'EXITED'
+                WHERE id = ? AND status = 'PARKED'
+                """,
+                (
+                    exit_dt.isoformat(timespec="seconds"),
+                    duration_mins,
+                    amount,
+                    record["id"],
+                ),
+            )
+
+    except (sqlite3.Error, ValueError):
+        app.logger.exception("Error while processing vehicle exit.")
+        flash("Could not process this exit. Please try again.")
+        return redirect(url_for("home"))
+
+    return render_dashboard(
+        exit_gate_open=True,
+        receipt={
+            "vehicle": record["vehicle_no"],
+            "type": record["vehicle_type"],
+            "slot": record["slot_no"],
+            "entry": entry_dt.strftime("%d-%m-%Y %H:%M:%S"),
+            "exit": exit_dt.strftime("%d-%m-%Y %H:%M:%S"),
+            "mins": duration_mins,
+            "hours": billed_hours,
+            "amount": amount,
+        },
+    )
+
+
+if __name__ == "__main__":
+    init_db()
+    print("====================================================")
+    print("       QR-BASED SMART PARKING SYSTEM")
+    print("====================================================")
+    print("Database initialized successfully.")
+    print(f"Total parking slots: {TOTAL_SLOTS}")
+    print(f"Parking rate: Rs. {HOURLY_RATE:.2f} per hour")
+    print("Open in browser: http://127.0.0.1:5000")
+    print("Press CTRL+C to stop the server.")
+    print("====================================================")
+
+    # debug=False is safer as a default. Enable debug locally only while developing.
+    app.run(host="127.0.0.1", port=5000, debug=False)
